@@ -1,0 +1,8 @@
+DATA AVAILABILITY
+
+The study uses publicly available NSE F&O UDiFF Bhavcopy files and India VIX historical data from NSE India. These source data are not redistributed in this repository. Users seeking to reproduce the analysis should obtain the relevant historical files directly from NSE India.
+
+The repository provides the research documentation and analysis code made available here. The fixed-strike robustness script requires the processed ATM panel (`nifty_atm_straddle.csv`) and the corresponding daily NSE Bhavcopy files; these input datasets are not bundled with the script.
+
+The published paper is available at:
+https://doi.org/10.5281/zenodo.25163854
