@@ -1,16 +1,19 @@
 """Fixed-strike robustness check for the Nifty weekly-options expiry study.
 
-Place this script anywhere inside the research project. It looks for the ATM panel
-and Bhavcopy folder in the project root, then writes an Excel workbook to
-results/robustness/fixed_strike_results.xlsx.
+Inputs:
+  - data/processed/nifty_atm_straddle.csv
+  - NSE F&O Bhavcopy .csv/.zip files in ./bhavcopy/
 
-Expected ATM panel columns: Date, Expiry, ATM_Strike
-Expected UDiFF Bhavcopy columns: TradDt, TckrSymb, FinInstrmTp, XpryDt,
-                                 StrkPric, OptnTp, ClsPric
+Output:
+  - results/robustness/fixed_strike_results.xlsx
+  - results/robustness/fixed_strike_results.log.txt
+
+The opening ATM strike for each expiry cycle is held constant through that cycle.
+Daily percentage changes are calculated only across consecutive trading dates in
+the processed ATM panel calendar. Missing sessions are never bridged.
 """
 from __future__ import annotations
 
-import sys
 import traceback
 import zipfile
 from pathlib import Path
@@ -19,9 +22,9 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-
 ATM_FILENAME = "nifty_atm_straddle.csv"
 POST_CHANGE_DATE = pd.Timestamp("2025-09-01")
+
 COL = {
     "date": "TradDt",
     "symbol": "TckrSymb",
@@ -34,31 +37,35 @@ COL = {
 
 
 def locate_project() -> tuple[Path, Path, Path]:
-    """Find the project root, ATM panel, and Bhavcopy folder without relying on cwd."""
+    """Locate project root, processed ATM panel, and local Bhavcopy folder."""
     script_dir = Path(__file__).resolve().parent
     cwd = Path.cwd().resolve()
-    search_dirs = []
+    search_dirs: list[Path] = []
     for base in (script_dir, cwd):
-        for p in (base, *base.parents):
-            if p not in search_dirs:
-                search_dirs.append(p)
+        for parent in (base, *base.parents):
+            if parent not in search_dirs:
+                search_dirs.append(parent)
 
-    atm_candidates = []
+    atm_candidates: list[Path] = []
     for root in search_dirs:
         atm_candidates.extend([
-            root / ATM_FILENAME,
             root / "data" / "processed" / ATM_FILENAME,
+            root / ATM_FILENAME,
         ])
+
     atm_path = next((p for p in atm_candidates if p.is_file()), None)
     if atm_path is None:
-        checked = "\n".join(str(p) for p in atm_candidates[:12])
+        checked = "\n".join(str(p) for p in atm_candidates[:15])
         raise FileNotFoundError(
-            f"Could not find {ATM_FILENAME}. Put it in the project root or in "
-            f"data/processed/. Locations checked include:\n{checked}"
+            f"Could not find {ATM_FILENAME}. Expected it in data/processed/ "
+            f"or the project root. Checked:\n{checked}"
         )
 
-    # If ATM file is in data/processed, its project root is two levels up.
-    project_root = atm_path.parent.parent.parent if atm_path.parent.name == "processed" else atm_path.parent
+    # The normal repository location is <root>/data/processed/file.csv.
+    if atm_path.parent.name == "processed" and atm_path.parent.parent.name == "data":
+        project_root = atm_path.parent.parent.parent
+    else:
+        project_root = atm_path.parent
 
     bhav_candidates = [
         project_root / "bhavcopy",
@@ -71,263 +78,353 @@ def locate_project() -> tuple[Path, Path, Path]:
     if bhav_dir is None:
         checked = "\n".join(str(p) for p in bhav_candidates)
         raise FileNotFoundError(
-            "Could not find the Bhavcopy folder. Put all your NSE .zip/.csv files "
-            f"inside a folder named 'bhavcopy'. Locations checked:\n{checked}"
+            "Could not find a folder named 'bhavcopy'. Put the NSE .csv/.zip "
+            f"files there. Checked:\n{checked}"
         )
     return project_root, atm_path, bhav_dir
 
 
 def read_bhavcopy(path: Path) -> pd.DataFrame:
+    """Read a CSV or the first CSV member of a Bhavcopy ZIP archive."""
     if path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(path) as zf:
-            csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+        with zipfile.ZipFile(path) as archive:
+            csv_names = [name for name in archive.namelist()
+                         if name.lower().endswith(".csv")]
             if not csv_names:
-                raise ValueError("ZIP file contains no CSV")
-            # NSE Bhavcopy ZIPs normally contain one data CSV.
-            with zf.open(csv_names[0]) as stream:
+                raise ValueError("ZIP archive contains no CSV file")
+            with archive.open(csv_names[0]) as stream:
                 return pd.read_csv(stream, low_memory=False)
     if path.suffix.lower() == ".csv":
         return pd.read_csv(path, low_memory=False)
-    raise ValueError("Unsupported file type")
+    raise ValueError(f"Unsupported input file type: {path.suffix}")
 
 
 def safe_mean(values: pd.Series) -> float:
     return float(values.mean()) if len(values) else float("nan")
 
 
-def run() -> Path:
-    project_root, atm_path, bhav_dir = locate_project()
-    output_path = project_root / "results" / "robustness" / "fixed_strike_results.xlsx"
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    print(f"Project folder : {project_root}")
-    print(f"ATM data       : {atm_path}")
-    print(f"Bhavcopy folder: {bhav_dir}")
-    print("Loading ATM panel...")
-
-    atm = pd.read_csv(atm_path)
+def load_atm_panel(path: Path) -> pd.DataFrame:
+    atm = pd.read_csv(path, encoding="utf-8-sig")
     atm.columns = [str(c).replace("\ufeff", "").strip() for c in atm.columns]
-    required_atm = {"Date", "Expiry", "ATM_Strike"}
-    missing_atm = required_atm - set(atm.columns)
-    if missing_atm:
-        raise ValueError(f"ATM panel is missing column(s): {', '.join(sorted(missing_atm))}")
+    required = {"Date", "Expiry", "ATM_Strike"}
+    missing = required - set(atm.columns)
+    if missing:
+        raise ValueError(f"ATM panel missing required columns: {sorted(missing)}")
 
     atm["Date"] = pd.to_datetime(atm["Date"], errors="coerce").dt.normalize()
     atm["Expiry"] = pd.to_datetime(atm["Expiry"], errors="coerce").dt.normalize()
     atm["ATM_Strike"] = pd.to_numeric(atm["ATM_Strike"], errors="coerce")
-    atm = atm.dropna(subset=["Date", "Expiry", "ATM_Strike"]).sort_values("Date").copy()
+    atm = atm.dropna(subset=["Date", "Expiry", "ATM_Strike"]).copy()
+    atm = atm.sort_values(["Expiry", "Date"]).reset_index(drop=True)
+
     if atm.empty:
-        raise ValueError("ATM panel has no usable rows after parsing Date, Expiry, and ATM_Strike.")
+        raise ValueError("ATM panel contains no usable rows.")
+    if atm.duplicated(["Date"]).any():
+        duplicates = atm.loc[atm.duplicated(["Date"], keep=False), "Date"].dt.strftime("%Y-%m-%d").unique()
+        raise ValueError(
+            "Expected one ATM panel row per trading date. Duplicate date(s): "
+            + ", ".join(duplicates[:10])
+        )
+    return atm
 
+
+def main() -> Path:
+    project_root, atm_path, bhav_dir = locate_project()
+    output_path = project_root / "results" / "robustness" / "fixed_strike_results.xlsx"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path = output_path.with_suffix(".log.txt")
+
+    print(f"Project root   : {project_root}")
+    print(f"ATM panel      : {atm_path}")
+    print(f"Bhavcopy folder: {bhav_dir}")
+
+    atm = load_atm_panel(atm_path)
+
+    # The first trading-date ATM strike in each expiry cycle is the opening strike.
     opening = (
-        atm.groupby("Expiry", as_index=False, sort=True)
-        .first()[["Expiry", "ATM_Strike"]]
-        .rename(columns={"ATM_Strike": "Fixed_Strike"})
+        atm.sort_values(["Expiry", "Date"])
+        .groupby("Expiry", as_index=False)
+        .first()[["Expiry", "Date", "ATM_Strike"]]
+        .rename(columns={"Date": "Opening_Date", "ATM_Strike": "Fixed_Strike"})
     )
-    opening["Fixed_Strike"] = pd.to_numeric(opening["Fixed_Strike"], errors="coerce").round(2)
-    k_map = dict(zip(opening["Expiry"], opening["Fixed_Strike"]))
+    opening["Fixed_Strike"] = opening["Fixed_Strike"].round(2)
+    strike_map = dict(zip(opening["Expiry"], opening["Fixed_Strike"]))
 
-    paths = sorted([p for p in bhav_dir.iterdir() if p.suffix.lower() in {".zip", ".csv"}])
+    trading_dates = sorted(pd.Timestamp(x) for x in atm["Date"].unique())
+    date_index = {date: index for index, date in enumerate(trading_dates)}
+
+    paths = sorted(p for p in bhav_dir.iterdir()
+                   if p.is_file() and p.suffix.lower() in {".csv", ".zip"})
     if not paths:
-        raise FileNotFoundError(f"No .zip or .csv Bhavcopy files found in {bhav_dir}")
+        raise FileNotFoundError(f"No .csv or .zip Bhavcopy files found in {bhav_dir}")
 
-    rows: list[dict] = []
+    matched_rows: list[dict] = []
     audit: list[dict] = []
     print(f"Found {len(paths):,} Bhavcopy files. Processing...")
 
-    for i, path in enumerate(paths, start=1):
-        entry = {"File": path.name, "Status": "Skipped", "Rows_Read": 0,
-                 "NIFTY_IDO_Rows": 0, "Fixed_Straddle_Found": 0, "Message": ""}
+    for file_no, path in enumerate(paths, start=1):
+        audit_row = {
+            "File": path.name,
+            "Status": "Skipped",
+            "Rows_Read": 0,
+            "NIFTY_IDO_Rows": 0,
+            "Fixed_Straddle_Found": 0,
+            "Message": "",
+        }
         try:
-            df = read_bhavcopy(path)
-            entry["Rows_Read"] = len(df)
-            df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
-            missing = set(COL.values()) - set(df.columns)
+            frame = read_bhavcopy(path)
+            audit_row["Rows_Read"] = len(frame)
+            frame.columns = [str(c).replace("\ufeff", "").strip() for c in frame.columns]
+            missing = set(COL.values()) - set(frame.columns)
             if missing:
-                raise ValueError(f"Missing UDiFF column(s): {', '.join(sorted(missing))}")
+                raise ValueError(f"Missing UDiFF column(s): {sorted(missing)}")
 
-            # Retain the instrument filter used in the original analysis script.
+            # Retain the instrument filter used in the supplied research workflow.
             mask = (
-                df[COL["symbol"]].astype(str).str.strip().str.upper().eq("NIFTY")
-                & df[COL["instrument"]].astype(str).str.strip().str.upper().eq("IDO")
+                frame[COL["symbol"]].astype(str).str.strip().str.upper().eq("NIFTY")
+                & frame[COL["instrument"]].astype(str).str.strip().str.upper().eq("IDO")
             )
-            df = df.loc[mask].copy()
-            entry["NIFTY_IDO_Rows"] = len(df)
-            if df.empty:
-                entry["Message"] = "No NIFTY rows with FinInstrmTp=IDO"
-                audit.append(entry)
+            frame = frame.loc[mask].copy()
+            audit_row["NIFTY_IDO_Rows"] = len(frame)
+
+            if frame.empty:
+                audit_row["Message"] = "No NIFTY rows with FinInstrmTp=IDO"
+                audit.append(audit_row)
                 continue
 
-            df[COL["date"]] = pd.to_datetime(df[COL["date"]], errors="coerce").dt.normalize()
-            df[COL["expiry"]] = pd.to_datetime(df[COL["expiry"]], errors="coerce").dt.normalize()
-            df[COL["strike"]] = pd.to_numeric(df[COL["strike"]], errors="coerce").round(2)
-            df[COL["close"]] = pd.to_numeric(df[COL["close"]], errors="coerce")
-            df[COL["option"]] = df[COL["option"]].astype(str).str.strip().str.upper()
-            df = df.dropna(subset=[COL["date"], COL["expiry"], COL["strike"], COL["close"]])
-            if df.empty:
-                entry["Message"] = "NIFTY IDO rows had no usable dates, strikes, or closing prices"
-                audit.append(entry)
-                continue
+            frame[COL["date"]] = pd.to_datetime(frame[COL["date"]], errors="coerce").dt.normalize()
+            frame[COL["expiry"]] = pd.to_datetime(frame[COL["expiry"]], errors="coerce").dt.normalize()
+            frame[COL["strike"]] = pd.to_numeric(frame[COL["strike"]], errors="coerce").round(2)
+            frame[COL["close"]] = pd.to_numeric(frame[COL["close"]], errors="coerce")
+            frame[COL["option"]] = frame[COL["option"]].astype(str).str.strip().str.upper()
+            frame = frame.dropna(subset=[
+                COL["date"], COL["expiry"], COL["strike"], COL["close"]
+            ])
 
-            # One Bhavcopy file should represent one trading date. Use each date
-            # present in the file so this also handles a file containing multiple dates.
-            for day, day_df in df.groupby(COL["date"]):
-                eligible = day_df[day_df[COL["expiry"]] >= day]
+            for day, day_frame in frame.groupby(COL["date"], sort=True):
+                day = pd.Timestamp(day)
+                if day not in date_index:
+                    continue
+
+                eligible = day_frame.loc[day_frame[COL["expiry"]] >= day]
                 if eligible.empty:
                     continue
+
                 expiry = eligible[COL["expiry"]].min()
-                if expiry not in k_map:
+                if expiry not in strike_map:
                     continue
-                strike = k_map[expiry]
-                same_contract = eligible[
+
+                fixed_strike = strike_map[expiry]
+                pair = eligible.loc[
                     (eligible[COL["expiry"]] == expiry)
-                    & (eligible[COL["strike"]].round(2) == strike)
+                    & (eligible[COL["strike"]] == fixed_strike)
                 ]
-                ce = same_contract.loc[same_contract[COL["option"]] == "CE", COL["close"]]
-                pe = same_contract.loc[same_contract[COL["option"]] == "PE", COL["close"]]
-                if not ce.empty and not pe.empty:
-                    rows.append({
-                        "Date": day,
-                        "Expiry": expiry,
-                        "Fixed_Strike": strike,
-                        "Fixed_CE_Close": float(ce.iloc[0]),
-                        "Fixed_PE_Close": float(pe.iloc[0]),
-                        "Fixed_Straddle": float(ce.iloc[0]) + float(pe.iloc[0]),
-                        "Source_File": path.name,
-                    })
-                    entry["Fixed_Straddle_Found"] += 1
+                ce = pair.loc[pair[COL["option"]] == "CE", COL["close"]]
+                pe = pair.loc[pair[COL["option"]] == "PE", COL["close"]]
 
-            if entry["Fixed_Straddle_Found"]:
-                entry["Status"] = "Matched"
-                entry["Message"] = "Fixed-strike CE and PE prices found"
-            else:
-                entry["Message"] = "No matching expiry/strike CE+PE pair found"
+                if ce.empty or pe.empty:
+                    continue
+
+                # If duplicate rows exist for the same contract, do not silently
+                # choose one: flag the ambiguity for audit and skip that pair.
+                if len(ce) != 1 or len(pe) != 1:
+                    audit_row["Message"] = (
+                        f"Ambiguous duplicate CE/PE records on {day.date()} "
+                        f"for expiry {expiry.date()} strike {fixed_strike}"
+                    )
+                    continue
+
+                matched_rows.append({
+                    "Date": day,
+                    "Expiry": expiry,
+                    "Fixed_Strike": fixed_strike,
+                    "Fixed_CE_Close": float(ce.iloc[0]),
+                    "Fixed_PE_Close": float(pe.iloc[0]),
+                    "Fixed_Straddle": float(ce.iloc[0] + pe.iloc[0]),
+                    "Source_File": path.name,
+                })
+                audit_row["Fixed_Straddle_Found"] += 1
+
+            if audit_row["Fixed_Straddle_Found"]:
+                audit_row["Status"] = "Matched"
+                if not audit_row["Message"]:
+                    audit_row["Message"] = "Fixed-strike CE and PE prices found"
+            elif not audit_row["Message"]:
+                audit_row["Message"] = "No matching expiry/strike CE+PE pair found"
+
         except Exception as exc:
-            entry["Status"] = "Error"
-            entry["Message"] = f"{type(exc).__name__}: {exc}"
-        audit.append(entry)
-        if i % 25 == 0 or i == len(paths):
-            print(f"  Processed {i:,}/{len(paths):,} files; matched observations so far: {len(rows):,}")
+            audit_row["Status"] = "Error"
+            audit_row["Message"] = f"{type(exc).__name__}: {exc}"
 
-    fix_df = pd.DataFrame(rows)
-    if not fix_df.empty:
-        fix_df["Date"] = pd.to_datetime(fix_df["Date"]).dt.normalize()
-        fix_df["Expiry"] = pd.to_datetime(fix_df["Expiry"]).dt.normalize()
-        fix_df = fix_df.sort_values(["Date", "Expiry"]).drop_duplicates(["Date", "Expiry"], keep="first")
+        audit.append(audit_row)
+        if file_no % 25 == 0 or file_no == len(paths):
+            print(
+                f"Processed {file_no:,}/{len(paths):,}; "
+                f"matched observations so far: {len(matched_rows):,}"
+            )
 
-    # Use the complete trading-date calendar from the ATM panel, not only dates
-    # on which the fixed-strike contract was successfully found.
-    trading_dates = sorted(atm["Date"].dropna().unique())
-    date_index = {pd.Timestamp(d): i for i, d in enumerate(trading_dates)}
-
-    if fix_df.empty:
-        m = pd.DataFrame(columns=["Date", "Expiry", "Fixed_Strike", "Fixed_CE_Close",
-                                  "Fixed_PE_Close", "Fixed_Straddle", "Source_File",
-                                  "Post", "Standard", "TDTE", "Fixed_Chg"])
-        summary = pd.DataFrame(columns=["TDTE", "N_Thu", "N_Tue", "Mean_Thu_pct", "Mean_Tue_pct",
-                                        "Diff_Tue_minus_Thu_pp", "Welch_p", "Mann_Whitney_p"])
-    else:
-        m = atm[["Date", "Expiry"]].drop_duplicates().merge(fix_df, on=["Date", "Expiry"], how="inner")
-        m["Post"] = (m["Expiry"] >= POST_CHANGE_DATE).astype(int)
-        m["Standard"] = (
-            ((m["Post"] == 0) & (m["Expiry"].dt.weekday == 3))
-            | ((m["Post"] == 1) & (m["Expiry"].dt.weekday == 1))
+    fixed = pd.DataFrame(matched_rows)
+    if fixed.empty:
+        raise RuntimeError(
+            "No fixed-strike observations were matched. Review the File_Audit "
+            "sheet/log and confirm the Bhavcopy folder and column schema."
         )
-        m["TDTE"] = [
-            date_index.get(pd.Timestamp(e), np.nan) - date_index.get(pd.Timestamp(d), np.nan)
-            if pd.Timestamp(e) in date_index and pd.Timestamp(d) in date_index else np.nan
-            for d, e in zip(m["Date"], m["Expiry"])
-        ]
-        m = m.sort_values(["Expiry", "Date"]).copy()
-        m["Fixed_Chg"] = m.groupby("Expiry")["Fixed_Straddle"].pct_change(fill_method=None) * 100
 
-        standard = m[m["Standard"]].copy()
-        summary_rows = []
-        for t in (3, 2, 1, 0):
-            thu = standard.loc[(standard["TDTE"] == t) & (standard["Post"] == 0), "Fixed_Chg"].dropna()
-            tue = standard.loc[(standard["TDTE"] == t) & (standard["Post"] == 1), "Fixed_Chg"].dropna()
-            if len(thu) > 0 and len(tue) > 0:
-                welch_p = float(stats.ttest_ind(tue, thu, equal_var=False, nan_policy="omit").pvalue)
-                mw_p = float(stats.mannwhitneyu(tue, thu, alternative="two-sided").pvalue)
-            else:
-                welch_p = float("nan")
-                mw_p = float("nan")
-            mean_thu = safe_mean(thu)
-            mean_tue = safe_mean(tue)
-            summary_rows.append({
-                "TDTE": t,
-                "N_Thu": len(thu),
-                "N_Tue": len(tue),
-                "Mean_Thu_pct": mean_thu,
-                "Mean_Tue_pct": mean_tue,
-                "Diff_Tue_minus_Thu_pp": mean_tue - mean_thu if len(thu) and len(tue) else np.nan,
-                "Welch_p": welch_p,
-                "Mann_Whitney_p": mw_p,
-            })
-        summary = pd.DataFrame(summary_rows)
+    fixed["Date"] = pd.to_datetime(fixed["Date"]).dt.normalize()
+    fixed["Expiry"] = pd.to_datetime(fixed["Expiry"]).dt.normalize()
 
+    # Do not silently retain one of multiple observations for a date/expiry.
+    duplicate_keys = fixed.duplicated(["Date", "Expiry"], keep=False)
+    if duplicate_keys.any():
+        bad = fixed.loc[duplicate_keys, ["Date", "Expiry", "Source_File"]]
+        raise ValueError(
+            "Duplicate fixed-strike observations found for Date/Expiry. "
+            "Inspect the source archives for duplicate files/records:\n"
+            + bad.head(15).to_string(index=False)
+        )
+
+    # Merge against the complete ATM panel calendar, preserving dates without matches.
+    panel = atm[["Date", "Expiry"]].merge(
+        fixed, on=["Date", "Expiry"], how="left", validate="one_to_one"
+    )
+    panel["Post"] = (panel["Expiry"] >= POST_CHANGE_DATE).astype(int)
+    panel["Standard"] = (
+        ((panel["Post"] == 0) & (panel["Expiry"].dt.weekday == 3))
+        | ((panel["Post"] == 1) & (panel["Expiry"].dt.weekday == 1))
+    )
+    panel["TDTE"] = [
+        date_index[pd.Timestamp(expiry)] - date_index[pd.Timestamp(day)]
+        if pd.Timestamp(expiry) in date_index and pd.Timestamp(day) in date_index
+        else np.nan
+        for day, expiry in zip(panel["Date"], panel["Expiry"])
+    ]
+
+    panel = panel.sort_values(["Expiry", "Date"]).copy()
+    panel["Trading_Date_Index"] = panel["Date"].map(date_index)
+    panel["Previous_Trading_Date_Index"] = (
+        panel.groupby("Expiry")["Trading_Date_Index"].shift(1)
+    )
+    panel["Trading_Day_Gap"] = (
+        panel["Trading_Date_Index"] - panel["Previous_Trading_Date_Index"]
+    )
+    panel["Fixed_Chg"] = (
+        panel.groupby("Expiry")["Fixed_Straddle"]
+        .pct_change(fill_method=None) * 100
+    )
+    # pct_change above is only retained when the previous observed fixed-strike
+    # price is exactly one trading session earlier. Missing sessions are not bridged.
+    panel.loc[panel["Trading_Day_Gap"] != 1, "Fixed_Chg"] = np.nan
+
+    standard = panel.loc[panel["Standard"]].copy()
+    summary_rows = []
+    for tdte in (3, 2, 1, 0):
+        thu = standard.loc[
+            (standard["TDTE"] == tdte) & (standard["Post"] == 0), "Fixed_Chg"
+        ].dropna()
+        tue = standard.loc[
+            (standard["TDTE"] == tdte) & (standard["Post"] == 1), "Fixed_Chg"
+        ].dropna()
+
+        if len(thu) > 0 and len(tue) > 0:
+            welch_p = float(stats.ttest_ind(
+                tue, thu, equal_var=False, nan_policy="omit"
+            ).pvalue)
+            mw_p = float(stats.mannwhitneyu(
+                tue, thu, alternative="two-sided"
+            ).pvalue)
+        else:
+            welch_p = float("nan")
+            mw_p = float("nan")
+
+        mean_thu = safe_mean(thu)
+        mean_tue = safe_mean(tue)
+        summary_rows.append({
+            "TDTE": tdte,
+            "N_Thu": len(thu),
+            "N_Tue": len(tue),
+            "Mean_Thu_pct": mean_thu,
+            "Mean_Tue_pct": mean_tue,
+            "Diff_Tue_minus_Thu_pp": (
+                mean_tue - mean_thu if len(thu) and len(tue) else np.nan
+            ),
+            "Welch_p": welch_p,
+            "Mann_Whitney_p": mw_p,
+        })
+    summary = pd.DataFrame(summary_rows)
+
+    audit_df = pd.DataFrame(audit)
     run_info = pd.DataFrame([
         {"Item": "ATM panel", "Value": str(atm_path)},
         {"Item": "Bhavcopy folder", "Value": str(bhav_dir)},
         {"Item": "Bhavcopy files discovered", "Value": len(paths)},
-        {"Item": "Bhavcopy files with matched observations", "Value": sum(a["Status"] == "Matched" for a in audit)},
-        {"Item": "Bhavcopy files with errors", "Value": sum(a["Status"] == "Error" for a in audit)},
-        {"Item": "Fixed-strike observations", "Value": len(fix_df)},
+        {"Item": "Bhavcopy files with matched observations",
+         "Value": int((audit_df["Status"] == "Matched").sum())},
+        {"Item": "Bhavcopy files with errors",
+         "Value": int((audit_df["Status"] == "Error").sum())},
+        {"Item": "Fixed-strike observations", "Value": len(fixed)},
+        {"Item": "ATM panel trading dates", "Value": len(trading_dates)},
         {"Item": "Post-change threshold", "Value": str(POST_CHANGE_DATE.date())},
-        {"Item": "Instrument filter", "Value": "FinInstrmTp == IDO (same as supplied script)"},
-        {"Item": "TDTE calendar", "Value": "All trading dates in the ATM panel"},
-        {"Item": "Note", "Value": "This workbook is a robustness check; inspect File_Audit and Methodology before using results."},
+        {"Item": "Instrument filter", "Value": "TckrSymb=NIFTY and FinInstrmTp=IDO"},
+        {"Item": "TDTE calendar", "Value": "Trading dates in the processed ATM panel"},
+        {"Item": "Missing-session rule",
+         "Value": "Fixed_Chg is missing unless prior matched observation is previous trading date"},
+        {"Item": "Note",
+         "Value": "Review File_Audit and Daily_Data before interpreting results."},
     ])
+
     methodology = pd.DataFrame({"Methodology": [
-        "The opening ATM_Strike for each expiry cycle is held fixed throughout that cycle.",
-        "For each trading date, the script selects the nearest unexpired NIFTY IDO expiry and retrieves CE and PE closing prices at that cycle's fixed strike.",
+        "The first available ATM_Strike for each expiry cycle is treated as the opening strike.",
+        "The opening strike is held constant throughout that expiry cycle.",
+        "For each trading date, the script selects the nearest eligible unexpired NIFTY IDO expiry represented in the ATM panel.",
+        "CE and PE closing prices are selected at that expiry and the cycle's fixed opening strike.",
         "Fixed_Straddle = Fixed_CE_Close + Fixed_PE_Close.",
-        "Fixed_Chg is the percentage change in that fixed-strike straddle from the previous observed trading date for the same expiry.",
-        "TDTE is calculated using the complete trading-date calendar in the ATM panel.",
-        "Standard cycles are Thursday expiries before 2025-09-01 and Tuesday expiries from 2025-09-01 onward, matching the supplied script's rule.",
-        "The instrument filter FinInstrmTp == IDO is retained from the supplied script and should be verified against the Bhavcopy files.",
-        "The Welch and Mann-Whitney tests compare the fixed-strike percentage changes between pre-change Thursday and post-change Tuesday standard cycles.",
-        "This is not a causal estimate. Daily option prices also reflect underlying-price moves, implied volatility, and changing moneyness.",
+        "Fixed_Chg is the percentage change from the previous matched observation for the same expiry, retained only if the observations are on consecutive ATM-panel trading dates.",
+        "TDTE is calculated using the complete trading-date calendar in the processed ATM panel.",
+        "Standard cycles are Thursday expiries before 2025-09-01 and Tuesday expiries from 2025-09-01 onward.",
+        "The instrument filter TckrSymb=NIFTY and FinInstrmTp=IDO is retained from the supplied workflow and should be checked against the source Bhavcopy schema.",
+        "Welch and Mann-Whitney tests compare fixed-strike percentage changes between pre-change Thursday and post-change Tuesday standard cycles.",
+        "The fixed-strike premium can become ITM or OTM as Nifty moves; the measure is not pure theta and also reflects moneyness, intrinsic value, delta, and implied volatility.",
+        "This script does not independently reproduce the paper's separate lagged-India-VIX controlled regression estimates.",
     ]})
 
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
         summary.to_excel(writer, sheet_name="Summary", index=False)
-        m.to_excel(writer, sheet_name="Daily_Data", index=False)
+        panel.to_excel(writer, sheet_name="Daily_Data", index=False)
         opening.to_excel(writer, sheet_name="Opening_Strikes", index=False)
-        pd.DataFrame(audit).to_excel(writer, sheet_name="File_Audit", index=False)
+        audit_df.to_excel(writer, sheet_name="File_Audit", index=False)
         run_info.to_excel(writer, sheet_name="Run_Info", index=False)
         methodology.to_excel(writer, sheet_name="Methodology", index=False)
 
-    log_path = output_path.with_suffix(".log.txt")
     with log_path.open("w", encoding="utf-8") as log:
         log.write(f"Workbook: {output_path}\n")
         log.write(f"ATM panel: {atm_path}\nBhavcopy folder: {bhav_dir}\n")
-        log.write(f"Files: {len(paths)}; matched files: {sum(a['Status'] == 'Matched' for a in audit)}; observations: {len(fix_df)}\n\n")
-        for entry in audit:
-            if entry["Status"] != "Matched":
-                log.write(f"{entry['Status']} | {entry['File']} | {entry['Message']}\n")
+        log.write(
+            f"Files discovered: {len(paths)}; "
+            f"matched files: {(audit_df['Status'] == 'Matched').sum()}; "
+            f"files with errors: {(audit_df['Status'] == 'Error').sum()}; "
+            f"matched observations: {len(fixed)}\n\n"
+        )
+        for item in audit:
+            if item["Status"] != "Matched" or item["Message"] != "Fixed-strike CE and PE prices found":
+                log.write(
+                    f"{item['Status']} | {item['File']} | "
+                    f"{item['Message']} | matches={item['Fixed_Straddle_Found']}\n"
+                )
 
-    print("\nFinished.")
-    print(f"Fixed-strike observations: {len(fix_df):,}")
-    print(f"Excel workbook saved to: {output_path}")
-    print(f"Run log saved to       : {log_path}")
-    if fix_df.empty:
-        print("WARNING: No fixed-strike observations were matched. Open the File_Audit sheet and the .log.txt file.")
+    print("\nCompleted successfully.")
+    print(f"Matched fixed-strike observations: {len(fixed):,}")
+    print(f"Workbook: {output_path}")
+    print(f"Log:      {log_path}")
+    print("\nIMPORTANT: Compare the new Summary sheet with the paper's fixed-strike table.")
+    print("If sample sizes or estimates change, investigate the missing-session rule and audit.")
     return output_path
 
 
 if __name__ == "__main__":
     try:
-        run()
-    except Exception as exc:
-        print("\nTHE SCRIPT STOPPED WITH AN ERROR")
-        print(f"{type(exc).__name__}: {exc}")
-        print("\nFull traceback:")
+        main()
+    except Exception:
+        print("\nERROR: The fixed-strike analysis did not complete.")
         traceback.print_exc()
-        print("\nFix the error shown above and run the script again.")
-        if sys.stdin.isatty():
-            input("\nPress Enter to close this window...")
-        sys.exit(1)
-    else:
-        if sys.stdin.isatty():
-            input("\nPress Enter to close this window...")
+        input("\nPress Enter to close this window...")
+        raise
