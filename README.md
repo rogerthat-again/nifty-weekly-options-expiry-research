@@ -1,161 +1,83 @@
-# Nifty Weekly Options Expiry Research
+# Does the Expiry Day Matter? Time Decay in Nifty Weekly Options
 
-**Paper:** *Does the Expiry Day Matter? Time Decay in Nifty Weekly Options Around the 2025 Thursday-to-Tuesday Shift*  
+**Research paper:** *Does the Expiry Day Matter? Time Decay in Nifty Weekly Options Around the 2025 Thursday-to-Tuesday Shift*  
 **Author:** Shivam Sanjay Chintawar  
-**Author affiliation stated in the paper:** BBA (Finance), BMCC, Pune, India  
-**Research record:** https://doi.org/10.5281/zenodo.25163854  
-**Code and supporting files:** https://github.com/rogerthat-again/nifty-weekly-options-expiry-research
+**Affiliation:** BBA (Finance), BMCC, Pune, India  
+**Published research record:** [https://doi.org/10.5281/zenodo.25163854](https://doi.org/10.5281/zenodo.25163854)
 
-## Overview
+## Research question
 
-This repository contains the research paper, processed data, India VIX input files, analysis scripts, and result workbooks associated with the study. The paper compares observed daily changes in Nifty weekly at-the-money (ATM) straddle prices across the Thursday-expiry and Tuesday-expiry regimes.
+This study examines whether the daily percentage change in Nifty weekly at-the-money (ATM) straddle premiums differed between the Thursday-expiry regime and the Tuesday-expiry regime introduced in September 2025. It also tests whether weekend-related premium changes are more consistent with trading time or calendar time, and whether the observed differences remain after volatility controls.
 
-The dependent variable is the observed percentage change in the straddle premium (call close plus put close). It is **not a direct measure of theoretical option theta**. Option premiums also respond to movements in the Nifty index, implied volatility, moneyness, liquidity, and contract selection.
+## Sample and data
 
-The study is observational. The expiry-day change coincided with other market and regulatory developments, and the design does not establish that the expiry-day change alone caused the observed differences.
+- **Sample period:** 2 December 2024 to 1 September 2026
+- **Trading-day observations:** 433
+- **Weekly cycles:** 39 Thursday-regime cycles and 53 Tuesday-regime cycles
+- **Primary source:** NSE F&O UDiFF Bhavcopy files
+- **Volatility series:** India VIX historical data from NSE India
+- **Price construction:** Daily ATM straddle premium = closing price of the ATM call + closing price of the ATM put, in rupees per unit.
 
-## Repository structure
+Contracts with expiry dates before 1 September 2025 are classified in the Thursday regime. Contracts expiring on or after 1 September 2025 are classified in the Tuesday regime. The first Tuesday-expiry contract in the sample expired on 2 September 2025.
 
-```text
-paper/
-  research_paper.pdf
+The main comparison uses standard cycles: Thursday expiries before the change and Tuesday expiries after the change. Holiday-shifted expiry cycles are excluded from the standard-cycle results and are considered separately in the paper.
 
-data/
-  processed/
-    nifty_atm_straddle.csv
-  india_vix/
-    hist_india_vix_*.csv
+## Main findings
 
-scripts/
-  download_bhavcopy.py
-  build_dataset.py
-  final_analysis.py
-  vix_regression.py
-  exploratory/
-    analyze_data.py
-    stats_test.py
-  robustness/
-    fixed_strike_check.py
+The main results compare daily percentage changes in the ATM straddle at each trading-day-to-expiry (TDTE) value.
 
-results/
-  results_tables.xlsx
-  vix_results.xlsx
-  robustness/
-    fixed_strike_results.xlsx
-    fixed_strike_results.log.txt
+| TDTE | Thursday mean | Tuesday mean | Tuesday − Thursday | Welch p-value |
+|---:|---:|---:|---:|---:|
+| 3 | -13.16% | -14.35% | -1.19 percentage points | 0.709 |
+| 2 | -24.09% | -13.49% | +10.59 percentage points | <0.001 |
+| 1 | -26.40% | -29.53% | -3.13 percentage points | 0.214 |
+| 0 | -90.96% | -85.94% | +5.02 percentage points | 0.0007 |
 
-documentation/
-  data_dictionary.md
-  reproducibility_notes.md
+With dVIX, absolute Nifty return and lagged India VIX controls, the estimated Tuesday-regime differences are:
 
-requirements.txt
-```
+| TDTE | Controlled difference | HC3 robust standard error | p-value |
+|---:|---:|---:|---:|
+| 3 | +5.07 pp | 3.27 | 0.126 |
+| 2 | +6.91 pp | 1.59 | <0.001 |
+| 1 | -8.95 pp | 2.08 | <0.001 |
+| 0 | +5.45 pp | 1.21 | <0.001 |
 
-The exact set of files present in a particular repository revision may differ. The raw daily NSE F&O Bhavcopy archives are not redistributed in this repository.
+The TDTE 1 result is specification-sensitive and is not relied upon as a central finding. The paper's interpretation focuses on the differences at TDTE 2 and TDTE 0, while acknowledging the observational design and weekday confounding.
 
-## Environment
+## Robustness checks
 
-The scripts are written for Python 3.10 or later. Install the dependencies from the repository root:
+The paper reports two additional checks for standard cycles:
 
-```bash
-python -m pip install -r requirements.txt
-```
+1. **Fixed-strike straddle:** the first available ATM strike recorded for each expiry cycle is held fixed while the call and put closing prices at that strike are followed through the cycle. The fixed-strike results are reported in Table 6.
+2. **Lagged-VIX-only regression:** the daily decay regression is re-estimated using predetermined lagged India VIX only, omitting contemporaneous dVIX and absolute Nifty return. This is a separate regression specification; it is not calculated by `fixed_strike_check.py`.
 
-The analysis uses Python packages including pandas, NumPy, SciPy, and openpyxl.
+Fixed-strike results:
 
-## Re-running the main analysis
+| TDTE | Fixed-strike Thursday mean | Fixed-strike Tuesday mean | Difference | Welch p-value |
+|---:|---:|---:|---:|---:|
+| 3 | +2.55% | -4.59% | -7.14 pp | 0.311 |
+| 2 | -12.21% | +4.03% | +16.23 pp | 0.009 |
+| 1 | -8.55% | -6.65% | +1.89 pp | 0.769 |
+| 0 | -7.62% | -1.42% | +6.20 pp | 0.615 |
 
-Run these commands from the repository root:
+The fixed-strike TDTE 2 difference is statistically significant at the paper's Bonferroni threshold of 0.0125. The fixed-strike TDTE 0 difference is not statistically significant.
 
-```bash
-python scripts/final_analysis.py
-python scripts/vix_regression.py
-```
+## Repository contents
 
-The scripts read the processed ATM dataset from `data/processed/`, read India VIX inputs from `data/india_vix/`, and write result workbooks under `results/`.
+The repository is intended to document the research and provide the analysis scripts and reproducibility information. NSE Bhavcopy source files and India VIX historical data are public exchange data and are not bundled here. Users seeking to reproduce the analysis must obtain the relevant source files and place them in the input locations described in the script documentation.
 
-The exploratory scripts are retained for research provenance. They are not the definitive analysis workflow.
+See:
+- [`documentation/reproducibility_notes.md`](documentation/reproducibility_notes.md)
+- [`documentation/data_dictionary.md`](documentation/data_dictionary.md)
 
-## Rebuilding the processed ATM dataset
+## Important interpretation and limitations
 
-The processed dataset was constructed from daily NSE F&O Bhavcopy data.
+This is an observational before-and-after comparison, not a causal estimate of the effect of the expiry-day change. The expiry weekday and the weekday corresponding to each TDTE changed together, so the study cannot separate a regime effect from a weekday effect. Other regulatory and market changes also occurred during the sample.
 
-1. Obtain the relevant historical daily F&O Bhavcopy files from the official [NSE website](https://www.nseindia.com/).
-2. Extract or place the downloaded `.csv` or `.zip` archives in a local folder named `bhavcopy/` at the repository root.
-3. Run:
+End-of-day option prices reflect more than theoretical theta. They can also move with the underlying index, implied volatility, liquidity and changing moneyness. India VIX is itself derived from option prices and is therefore not fully independent of the straddle prices.
 
-```bash
-python scripts/build_dataset.py bhavcopy
-```
-
-4. The dataset builder writes the constructed ATM panel. Compare the newly generated file with the committed `data/processed/nifty_atm_straddle.csv` before replacing the committed version.
-
-NSE website paths, archive formats, and access controls can change. The supplied download helper is provided for convenience and should not be assumed to work without checking the downloaded files.
-
-**Raw Bhavcopy archives are not included.** A complete independent rebuild therefore requires obtaining the relevant historical files from NSE. The processed dataset is included so readers can inspect and rerun the analysis without first downloading the full archive collection.
-
-## Fixed-strike robustness check
-
-The fixed-strike robustness script is:
-
-```text
-scripts/robustness/fixed_strike_check.py
-```
-
-It uses the opening ATM strike for each expiry cycle and holds that strike constant for the remaining observations in that cycle. For each trading date, it retrieves the corresponding NIFTY option closing prices for the call (CE) and put (PE) at that fixed strike, then calculates:
-
-```text
-Fixed_Straddle = Fixed_CE_Close + Fixed_PE_Close
-```
-
-The script uses the `nifty_atm_straddle.csv` date/expiry panel to define the study's trading-date calendar and expiry-cycle mapping. It reads local NSE Bhavcopy `.csv` or `.zip` files from a folder named `bhavcopy/` at the project root (or the supported locations documented in the script).
-
-Run from the repository root:
-
-```bash
-python scripts/robustness/fixed_strike_check.py
-```
-
-The script writes:
-
-```text
-results/robustness/fixed_strike_results.xlsx
-results/robustness/fixed_strike_results.log.txt
-```
-
-The workbook includes the fixed-strike summary, matched daily observations, opening strikes, file-level audit, run information, and methodology notes.
-
-**Daily-change safeguard:** a fixed-strike percentage change is calculated only when the current observation is on the immediately following trading date in the ATM panel's trading calendar. If an intermediate trading date is missing, the script leaves that change missing rather than treating a multi-session move as a one-day move.
-
-The script retains the `TckrSymb == NIFTY` and `FinInstrmTp == IDO` filters found in the supplied research workflow. Researchers should verify the instrument classification against the specific Bhavcopy format and dates they download. The script records file-level errors and unmatched files in the workbook audit and log; these should be reviewed rather than silently ignored.
-
-The fixed-strike analysis is a robustness exercise, not a pure-theta estimate. Because the index can move away from the opening strike, the fixed-strike straddle can become in-the-money or out-of-the-money. Its premium changes therefore also reflect changes in intrinsic value, delta, and implied volatility.
-
-The paper reports additional lagged-India-VIX controlled estimates. Those estimates should be interpreted using the regression specification described in the paper; the fixed-strike script's descriptive summary and two-sample tests alone do not independently reproduce every controlled estimate in the paper.
-
-## Data dictionary
-
-See [`documentation/data_dictionary.md`](documentation/data_dictionary.md).
-
-## Important limitations
-
-- The full original NSE Bhavcopy archive collection is not included.
-- The analysis is observational and does not isolate the causal effect of the expiry-day rule from weekday effects or other contemporaneous changes.
-- Observed straddle-premium changes are not identical to theoretical option theta.
-- ATM re-selection and fixed-strike approaches answer different questions; fixed-strike premiums can become increasingly non-ATM as the underlying moves.
-- India VIX is derived from option prices and is not a fully independent measure of market conditions.
-- Missing or unmatched source observations can affect sample sizes. The fixed-strike file audit should be reviewed whenever the robustness script is rerun.
+The results describe the sample and methodology in the paper. They are not trading advice.
 
 ## Citation
 
-Please cite the research paper using its Zenodo DOI:
-
-Shivam Sanjay Chintawar, *Does the Expiry Day Matter? Time Decay in Nifty Weekly Options Around the 2025 Thursday-to-Tuesday Shift*, Zenodo. https://doi.org/10.5281/zenodo.25163854
-
-If using the code or processed files, please also cite the GitHub repository:
-
-Shivam Sanjay Chintawar, *Nifty Weekly Options Expiry Research*, GitHub repository. https://github.com/rogerthat-again/nifty-weekly-options-expiry-research
-
-## Reproducibility statement
-
-The repository provides the processed dataset, supporting inputs, analysis scripts, and selected result workbooks. It is intended to make the research workflow more transparent and easier to inspect. It is not a claim that every result has been independently verified against every original NSE Bhavcopy record. Reproduction from raw source data requires obtaining the relevant NSE Bhavcopy archives and checking the file audit and generated outputs.
+Chintawar, S. S. (2026). *Does the Expiry Day Matter? Time Decay in Nifty Weekly Options Around the 2025 Thursday-to-Tuesday Shift*. Zenodo. https://doi.org/10.5281/zenodo.25163854
